@@ -124,7 +124,15 @@ jobs:
         env:
           USE_SYSTEM_FPM: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
         # Targets named here, so only this machine's architecture is built (the config lists both).
-        run: pnpm --filter @tensor/desktop package:linux AppImage deb --${{ matrix.arch }}
+        # The program's name and the .deb's maintainer are given here too: by default they come
+        # from the package name (@tensor/desktop, not a usable file name) and its author (no email,
+        # which a .deb requires). Publishing is left to the steps below.
+        run: >-
+          pnpm --filter @tensor/desktop package:linux AppImage deb --${{ matrix.arch }}
+          --publish never
+          -c.linux.executableName=tensor
+          "-c.linux.maintainer=Cencori <support@cencori.com>"
+          -c.extraMetadata.homepage=https://tensorade.app
 
       # electron-builder names Linux files by each format's own words for the architecture
       # (amd64, x86_64, aarch64): renamed to Tensor-<version>-<x64|arm64>.<ext>, the names the
