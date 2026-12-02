@@ -36,6 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: ${{ fromJSON(inputs.arch == 'x64' && '["x64"]' || inputs.arch == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
         include:
           - arch: x64
             runner: ubuntu-22.04
@@ -43,8 +44,6 @@ jobs:
           - arch: arm64
             runner: ubuntu-22.04-arm
             triple: aarch64-unknown-linux-gnu
-        exclude:
-          - arch: ${{ inputs.arch == 'x64' && 'arm64' || inputs.arch == 'arm64' && 'x64' || 'none' }}
     env:
       # As on Windows: Tensor ships the runtime inside the app and publishes no symbol files, so a
       # lighter release profile keeps the compile within the runner's time and memory.
