@@ -1,0 +1,158 @@
+name: Build Linux packages
+
+# Runs here, in the public release repository, where GitHub's Linux machines cost nothing, as the
+# Windows build does. The source is the private cencori/Tensor at the tag asked for, fetched with a
+# read-only token (secret TENSOR_SOURCE_TOKEN). This repository's logs are public: they show the
+# build's steps and output, never the secrets. The result goes to a draft release here.
+#
+# One machine per architecture: the runtime is Rust and is built natively (see
+# apps/desktop/scripts/build-runtime.mjs for why it is not cross-compiled). Ubuntu 22.04, so the
+# packages run on distributions with glibc 2.35 or newer, not only the newest.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The cencori/Tensor tag to build, like v0.5.4
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-build-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            triple: aarch64-unknown-linux-gnu
+    env:
+      # As on Windows: Tensor ships the runtime inside the app and publishes no symbol files, so a
+      # lighter release profile keeps the compile within the runner's time and memory.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "none"
+      CARGO_PROFILE_RELEASE_STRIP: "symbols"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+
+    steps:
+      - name: Check out Tensor at the tag
+        uses: actions/checkout@v4
+        with:
+          repository: cencori/Tensor
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.TENSOR_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libcap-dev libssl-dev clang fakeroot dpkg ruby ruby-dev
+
+      # electron-builder's bundled fpm (which makes the .deb) is x64 only; on arm64 it uses the
+      # system's.
+      - name: Install fpm (arm64)
+        if: matrix.arch == 'arm64'
+        run: sudo gem install fpm --no-document
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.17.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add ${{ matrix.triple }} --toolchain 1.95.0
+
+      - name: Cache Rust dependencies and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vendor/tensor/tensor-rs/target
+          key: linux-${{ matrix.arch }}-rust-${{ hashFiles('vendor/tensor/tensor-rs/Cargo.lock') }}-${{ hashFiles('vendor/tensor/tensor-rs/**/*.rs') }}
+          restore-keys: |
+            linux-${{ matrix.arch }}-rust-${{ hashFiles('vendor/tensor/tensor-rs/Cargo.lock') }}-
+            linux-${{ matrix.arch }}-rust-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Linux runtime
+        run: pnpm --filter @tensor/desktop runtime:build --target linux-${{ matrix.arch }}
+
+      - name: Save Linux Rust build cache
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            vendor/tensor/tensor-rs/target
+          key: linux-${{ matrix.arch }}-rust-${{ hashFiles('vendor/tensor/tensor-rs/Cargo.lock') }}-${{ hashFiles('vendor/tensor/tensor-rs/**/*.rs') }}
+
+      - name: Fetch Linux command-line tools
+        run: pnpm --filter @tensor/desktop tools:fetch --platform linux-${{ matrix.arch }}
+
+      - name: Build AppImage and .deb
+        env:
+          USE_SYSTEM_FPM: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
+        # Targets named here, so only this machine's architecture is built (the config lists both).
+        run: pnpm --filter @tensor/desktop package:linux AppImage deb --${{ matrix.arch }}
+
+      # electron-builder names Linux files by each format's own words for the architecture
+      # (amd64, x86_64, aarch64): renamed to Tensor-<version>-<x64|arm64>.<ext>, the names the
+      # release and the update manifest use.
+      - name: Name the packages and make checksums
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          out=apps/desktop/release/linux-out
+          mkdir -p "$out"
+          mapfile -t appimages < <(find apps/desktop/release -maxdepth 2 -name '*.AppImage' -type f)
+          mapfile -t debs < <(find apps/desktop/release -maxdepth 2 -name '*.deb' -type f)
+          appimage="${appimages[0]:-}"
+          deb="${debs[0]:-}"
+          if [[ ${#appimages[@]} -ne 1 || ${#debs[@]} -ne 1 ]]; then
+            echo "Expected one AppImage and one .deb for ${{ matrix.arch }}, found:" >&2
+            find apps/desktop/release -maxdepth 2 -type f >&2
+            exit 1
+          fi
+          cp "$appimage" "$out/Tensor-$version-${{ matrix.arch }}.AppImage"
+          cp "$deb" "$out/Tensor-$version-${{ matrix.arch }}.deb"
+          (cd "$out" && sha256sum Tensor-* > SHA256SUMS-${{ matrix.arch }}.txt && cat SHA256SUMS-${{ matrix.arch }}.txt)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # A long build must not be lost to where it is kept: artifacts share an account-wide quota,
+      # a draft release does not. One draft per architecture, visible only with write access.
+      - name: Attach Linux build to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "linux-build-$VERSION-${{ matrix.arch }}-${{ github.run_number }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Linux ${{ matrix.arch }} build $VERSION (run ${{ github.run_number }})" \
+            --notes "Linux ${{ matrix.arch }} build of cencori/Tensor ${{ inputs.tag }}. Not a release until its files are published." \
+            apps/desktop/release/linux-out/*
