@@ -31,19 +31,13 @@ concurrency:
 jobs:
   build-linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
+        # No include: an include that matches no chosen arch would be added as a job of its own.
         arch: ${{ fromJSON(inputs.arch == 'x64' && '["x64"]' || inputs.arch == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
-        include:
-          - arch: x64
-            runner: ubuntu-22.04
-            triple: x86_64-unknown-linux-gnu
-          - arch: arm64
-            runner: ubuntu-22.04-arm
-            triple: aarch64-unknown-linux-gnu
     env:
       # As on Windows: Tensor ships the runtime inside the app and publishes no symbol files, so a
       # lighter release profile keeps the compile within the runner's time and memory.
@@ -94,7 +88,7 @@ jobs:
       - name: Install Rust toolchain
         run: |
           rustup toolchain install 1.95.0 --profile minimal
-          rustup target add ${{ matrix.triple }} --toolchain 1.95.0
+          rustup target add ${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }} --toolchain 1.95.0
 
       - name: Cache Rust dependencies and build output
         uses: actions/cache@v4
