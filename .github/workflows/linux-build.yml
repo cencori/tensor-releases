@@ -15,12 +15,17 @@ on:
       tag:
         description: The cencori/Tensor tag to build, like v0.5.4
         required: true
+      arch:
+        description: Which architecture (both, x64 or arm64), to build one again without the other
+        required: false
+        default: both
 
 permissions:
   contents: write
 
+# Per architecture asked for, so building one again never cancels the other's run.
 concurrency:
-  group: linux-build-${{ inputs.tag }}
+  group: linux-build-${{ inputs.tag }}-${{ inputs.arch || 'both' }}
   cancel-in-progress: true
 
 jobs:
@@ -38,6 +43,8 @@ jobs:
           - arch: arm64
             runner: ubuntu-22.04-arm
             triple: aarch64-unknown-linux-gnu
+        exclude:
+          - arch: ${{ inputs.arch == 'x64' && 'arm64' || inputs.arch == 'arm64' && 'x64' || 'none' }}
     env:
       # As on Windows: Tensor ships the runtime inside the app and publishes no symbol files, so a
       # lighter release profile keeps the compile within the runner's time and memory.
@@ -57,9 +64,14 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
+        # A mirror mid-sync fails an update now and then (seen 2026-12-02 on arm64): tried again.
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update && break
+            echo "apt-get update failed (attempt $attempt); trying again shortly"
+            sleep 30
+          done
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             build-essential pkg-config libcap-dev libssl-dev clang fakeroot dpkg ruby ruby-dev
 
       # electron-builder's bundled fpm (which makes the .deb) is x64 only; on arm64 it uses the
